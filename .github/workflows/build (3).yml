@@ -1,0 +1,697 @@
+name: Build GB Mods
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: Win64, os: windows-latest }
+          - { target: Android32, os: ubuntu-latest }
+          - { target: Android64, os: ubuntu-latest }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Write mod files
+        shell: bash
+        run: |
+          mkdir -p tools installer
+          cat > CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.21)
+          set(CMAKE_CXX_STANDARD 23)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+          project(GBMods VERSION 1.0.0)
+          add_subdirectory($ENV{GEODE_SDK} ${CMAKE_CURRENT_BINARY_DIR}/geode)
+          add_subdirectory(tools)
+          add_subdirectory(installer)
+          EOF
+          cat > tools/mod.json <<'EOF'
+          {
+            "geode": "6.2.0",
+            "gd": { "win": "2.2091", "android": "2.2091" },
+            "id": "gb.tools",
+            "name": "GB Tools",
+            "version": "v1.0.0",
+            "developer": "GB",
+            "description": "Frame counter, practice macros and layout mode."
+          }
+          EOF
+          cat > tools/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.21)
+          set(CMAKE_CXX_STANDARD 23)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+          project(GBTools VERSION 1.0.0)
+          add_library(${PROJECT_NAME} SHARED main.cpp)
+          setup_geode_mod(${PROJECT_NAME})
+          EOF
+          cat > tools/main.cpp <<'EOF'
+          #include <Geode/Geode.hpp>
+          #include <Geode/modify/GJBaseGameLayer.hpp>
+          #include <Geode/modify/PlayLayer.hpp>
+          #include <Geode/modify/PauseLayer.hpp>
+          #include <Geode/modify/MenuLayer.hpp>
+          #include <Geode/modify/CCScheduler.hpp>
+          #include <algorithm>
+          #include <Geode/modify/EditorUI.hpp>
+          #include <filesystem>
+          #include <fstream>
+          #include <sstream>
+          using namespace geode::prelude;
+
+          struct Input { unsigned frame; int button; bool down; bool p1; };
+          static std::vector<Input> macro;
+          static size_t next = 0;
+          static bool recording = false, playing = false, injecting = false, layout = false;
+
+          static std::vector<std::pair<unsigned, int>> windows; // frame, window size
+          struct Tier { int min, max; char const* name; ccColor3B color; };
+          static Tier const tiers[7] = {
+              {9, 12, "9-12 Frames (~20Hz)", {130, 120, 255}}, {7, 8, "7-8 Frames (~30Hz)", {140, 200, 255}},
+              {5, 6, "5-6 Frames (~40Hz)", {140, 255, 140}}, {4, 4, "4 Frames (~60Hz)", {255, 255, 255}},
+              {3, 3, "3 Frames (~80Hz)", {255, 255, 120}}, {2, 2, "2 Frames (~120Hz)", {255, 180, 80}},
+              {0, 1, "0-1 Frames (~240Hz)", {255, 60, 80}}
+          };
+          static void readWindows(std::string const& text) {
+              windows.clear();
+              std::istringstream in(text);
+              unsigned frame; int size;
+              while (in >> frame >> size) windows.push_back({frame, size});
+          }
+          static unsigned frameNow(GJBaseGameLayer* l) { return l->m_gameState.m_currentProgress; }
+          static int slot = 1;
+          static int clicks = 0;
+          static auto macroPath() {
+              int id = PlayLayer::get()->m_level->m_levelID.value();
+              auto suffix = slot == 1 ? std::string() : "_" + std::to_string(slot);
+              return Mod::get()->getSaveDir() / (std::to_string(id) + suffix + ".gbm");
+          }
+          static void say(char const* text) { Notification::create(text)->show(); }
+
+          static std::vector<Input> original;
+          static bool analyzing = false, restart = false, died = false, survived = false;
+          static size_t target = 0;
+          static int offset = 0, dir = 0, size = 1;
+
+          // Moves one press, and its release, by `offset` frames.
+          static bool makeTrial() {
+              macro = original;
+              auto press = original[target];
+              long at = static_cast<long>(press.frame) + offset;
+              if (at < 0) return false;
+              for (size_t i = target; i < macro.size(); i++) {
+                  auto& in = macro[i];
+                  if (in.button != press.button || in.p1 != press.p1) continue;
+                  bool release = !in.down;
+                  in.frame += offset;
+                  if (release) break;
+              }
+              std::stable_sort(macro.begin(), macro.end(),
+                  [](Input const& a, Input const& b) { return a.frame < b.frame; });
+              return true;
+          }
+
+          static void finishAnalysis(char const* message) {
+              analyzing = playing = restart = died = survived = false;
+              macro = original;
+              std::ofstream out((Mod::get()->getSaveDir() / (std::to_string(PlayLayer::get()->m_level->m_levelID.value()) + ".fw")).native());
+              for (auto& [frame, window] : windows) out << frame << ' ' << window << '\n';
+              say(message);
+          }
+
+          // Called after each trial run.
+          static void nextTrial(bool ok) {
+              if (offset == 0 && dir == 0) {
+                  if (!ok) return finishAnalysis("Macro dies here: record it again");
+                  dir = -1;
+                  offset = -1;
+              } else if (ok && size <= 12) {
+                  size++;
+                  offset += dir;
+              } else if (dir == -1) {
+                  dir = 1;
+                  offset = 1;
+              } else {
+                  windows.push_back({original[target].frame, size});
+                  do target++; while (target < original.size() && !original[target].down);
+                  if (target == original.size()) return finishAnalysis("Frame windows done");
+                  offset = 0;
+                  dir = 0;
+                  size = 1;
+              }
+              restart = true;
+          }
+
+          class $modify(GJBaseGameLayer) {
+              bool isPlay() { return static_cast<GJBaseGameLayer*>(PlayLayer::get()) == this; }
+
+              void handleButton(bool down, int button, bool p1) {
+                  if (isPlay()) {
+                      if (playing && !injecting && PlayLayer::get()->m_isPracticeMode) return;
+                      if (down && !analyzing) clicks++;
+                      if (recording) macro.push_back({frameNow(this), button, down, p1});
+                  }
+                  GJBaseGameLayer::handleButton(down, button, p1);
+              }
+
+              void processCommands(float dt, bool half, bool last) {
+                  if (playing && isPlay() && PlayLayer::get()->m_isPracticeMode) {
+                      while (next < macro.size() && macro[next].frame <= frameNow(this)) {
+                          auto in = macro[next++];
+                          injecting = true;
+                          this->handleButton(in.down, in.button, in.p1);
+                          injecting = false;
+                      }
+                  }
+                  GJBaseGameLayer::processCommands(dt, half, last);
+              }
+          };
+
+          class $modify(GBPlayLayer, PlayLayer) {
+              struct Fields { CCLabelBMFont* label = nullptr; CCLabelBMFont* rows[7] = {}; CCLayerColor* screen = nullptr; CCLabelBMFont* progress = nullptr; };
+
+              bool init(GJGameLevel* level, bool dontCreateObjects) {
+                  macro.clear();
+                  next = 0;
+                  clicks = 0;
+                  recording = playing = false;
+                  analyzing = restart = died = survived = false;
+                  if (!PlayLayer::init(level, dontCreateObjects)) return false;
+                  auto label = CCLabelBMFont::create("Frame 0", "bigFont.fnt");
+                  label->setScale(0.35f);
+                  label->setAnchorPoint({0.f, 1.f});
+                  label->setPosition({5.f, CCDirector::get()->getWinSize().height - 5.f});
+                  this->addChild(label, 1000);
+                  m_fields->label = label;
+              std::ifstream file((Mod::get()->getSaveDir() / (std::to_string(level->m_levelID.value()) + ".fw")).native());
+              std::stringstream buffer;
+              buffer << file.rdbuf();
+              readWindows(buffer.str());
+              auto size = CCDirector::get()->getWinSize();
+              for (int t = 0; t < 7; t++) {
+                  auto row = CCLabelBMFont::create(tiers[t].name, "bigFont.fnt");
+                  row->setScale(0.3f);
+                  row->setAnchorPoint({1.f, 1.f});
+                  row->setPosition({size.width - 5.f, size.height - 25.f - t * 16.f});
+                  row->setColor(tiers[t].color);
+                  this->addChild(row, 1000);
+                  m_fields->rows[t] = row;
+              }
+                  auto screen = CCLayerColor::create({0, 0, 0, 170});
+                  screen->setVisible(false);
+                  this->addChild(screen, 999);
+                  m_fields->screen = screen;
+                  auto progress = CCLabelBMFont::create("", "bigFont.fnt");
+                  progress->setScale(0.45f);
+                  progress->setAlignment(kCCTextAlignmentCenter);
+                  progress->setPosition({size.width * 0.35f, size.height / 2});
+                  this->addChild(progress, 1001);
+                  m_fields->progress = progress;
+                  this->schedule(schedule_selector(GBPlayLayer::updateHud));
+                  return true;
+              }
+
+              void destroyPlayer(PlayerObject* player, GameObject* object) {
+                  if (analyzing && object != m_anticheatSpike) {
+                      died = true;
+                      return;
+                  }
+                  PlayLayer::destroyPlayer(player, object);
+              }
+
+              void levelComplete() {
+                  if (analyzing) {
+                      survived = true;
+                      return;
+                  }
+                  PlayLayer::levelComplete();
+              }
+
+              void updateHud(float) {
+                  if (analyzing && !m_isPracticeMode) finishAnalysis("Analysis stopped");
+                  if (analyzing) {
+                      if (restart) {
+                          restart = died = survived = false;
+                          if (makeTrial()) {
+                              this->resetLevelFromStart();
+                              next = 0;
+                          } else nextTrial(false);
+                      } else if (died) nextTrial(false);
+                      else if (survived || frameNow(this) > original[target].frame + 240) nextTrial(true);
+                  }
+                  auto text = fmt::format("Clicks: {}{}", clicks, recording ? " REC" : playing && !analyzing ? " PLAY" : "");
+                  m_fields->label->setString(text.c_str());
+                  m_fields->screen->setVisible(analyzing);
+                  m_fields->progress->setVisible(analyzing);
+                  if (analyzing) {
+                      int total = 0, done = 0;
+                      for (size_t i = 0; i < original.size(); i++) {
+                          if (!original[i].down) continue;
+                          total++;
+                          if (i < target) done++;
+                      }
+                      auto status = fmt::format("COUNTING...\nClick {} of {}\nTesting {} frames\nFrame {}\nPause and tap Analyze to cancel",
+                          std::min(done + 1, total), total, offset, frameNow(this));
+                      m_fields->progress->setString(status.c_str());
+                  }
+                  for (int t = 0; t < 7; t++) {
+                      int count = 0;
+                      for (auto& [frame, window] : windows)
+                          if ((analyzing || frame <= frameNow(this)) && window >= tiers[t].min && window <= tiers[t].max) count++;
+                      auto row = fmt::format("{}: {}", tiers[t].name, count);
+                      m_fields->rows[t]->setString(row.c_str());
+                      m_fields->rows[t]->setVisible(analyzing || !windows.empty());
+                  }
+              }
+
+              void addObject(GameObject* object) {
+                  if (layout && object->m_objectType == GameObjectType::Decoration)
+                      object->m_isHide = true;
+                  PlayLayer::addObject(object);
+              }
+
+              void resetLevel() {
+                  PlayLayer::resetLevel();
+                  auto now = frameNow(this);
+                  clicks = 0;
+                  if (recording) std::erase_if(macro, [now](Input const& i) { return i.frame >= now; });
+                  next = 0;
+                  while (next < macro.size() && macro[next].frame < now) next++;
+              }
+          };
+
+          // Runs trials 4x faster.
+          class $modify(CCScheduler) {
+              void update(float dt) {
+                  CCScheduler::update(analyzing ? dt * 4.f : dt);
+              }
+          };
+
+          // Welcome pop-up, once per game launch.
+          class $modify(MenuLayer) {
+              bool init() {
+                  if (!MenuLayer::init()) return false;
+                  static bool shown = false;
+                  if (!shown) {
+                      shown = true;
+                      auto alert = FLAlertLayer::create("Welcome",
+                          "Welcome to GB FRAME COUNTER BETA!\nTurn off Click Between Frames.", "OK");
+                      alert->m_scene = this;
+                      alert->show();
+                  }
+                  return true;
+              }
+          };
+
+          class MacroPopup : public Popup {
+              CCLabelBMFont* m_info = nullptr;
+              CCMenuItemSpriteExtra* m_slots[5] = {};
+
+              void button(char const* name, float x, float y, void (MacroPopup::*action)()) {
+                  auto sprite = ButtonSprite::create(name);
+                  sprite->setScale(0.65f);
+                  auto item = CCMenuItemExt::createSpriteExtra(sprite, [this, action](auto) { (this->*action)(); });
+                  item->setPosition({x, y});
+                  m_buttonMenu->addChild(item);
+              }
+
+              void refresh() {
+                  std::ifstream in(macroPath().native());
+                  int count = 0;
+                  std::string line;
+                  while (std::getline(in, line)) count++;
+                  auto text = fmt::format("Slot {}: {} saved, {} loaded", slot, count, macro.size());
+                  m_info->setString(text.c_str());
+                  for (int i = 0; i < 5; i++)
+                      m_slots[i]->setColor(i + 1 == slot ? ccColor3B{255, 255, 255} : ccColor3B{110, 110, 110});
+              }
+
+              void save() {
+                  if (macro.empty()) return say("Nothing to save");
+                  std::ofstream out(macroPath().native());
+                  for (auto& i : macro)
+                      out << i.frame << ' ' << i.button << ' ' << i.down << ' ' << i.p1 << '\n';
+                  out.close();
+                  say(out ? "Macro saved" : "Save failed");
+                  refresh();
+              }
+
+              void load() {
+                  std::ifstream in(macroPath().native());
+                  if (!in) return say("This slot is empty");
+                  macro.clear();
+                  next = 0;
+                  recording = false;
+                  Input i;
+                  while (in >> i.frame >> i.button >> i.down >> i.p1) macro.push_back(i);
+                  say("Macro loaded");
+                  refresh();
+              }
+
+              void erase() {
+                  createQuickPopup("Delete", "Delete the macro in this slot?", "Cancel", "Delete",
+                      [self = Ref(this)](auto, bool yes) {
+                          if (!yes) return;
+                          std::error_code error;
+                          std::filesystem::remove(macroPath().native(), error);
+                          self->refresh();
+                      });
+              }
+
+              void record() {
+                  recording = !recording;
+                  playing = false;
+                  if (recording) macro.clear();
+                  say(recording ? "Recording: restart the level" : "Recording stopped");
+                  refresh();
+              }
+
+              void play() {
+                  playing = !playing;
+                  recording = false;
+                  say(playing ? "Playback (practice mode): restart the level" : "Playback stopped");
+              }
+
+              void view() {
+                  std::string text = fmt::format("**{} inputs**\n\n", macro.size());
+                  for (size_t i = 0; i < macro.size() && i < 200; i++) {
+                      auto& in = macro[i];
+                      text += fmt::format("- Frame {}: {} {} (player {})\n", in.frame,
+                          in.button == 1 ? "jump" : in.button == 2 ? "left" : "right",
+                          in.down ? "press" : "release", in.p1 ? 1 : 2);
+                  }
+                  if (macro.size() > 200) text += "\nOnly the first 200 are shown.";
+                  MDPopup::create("Loaded macro", text, "OK")->show();
+              }
+
+              bool init() {
+                  if (!Popup::init(360.f, 260.f)) return false;
+                  this->setTitle("GB Macros");
+                  for (int i = 0; i < 5; i++) {
+                      auto sprite = ButtonSprite::create(std::to_string(i + 1).c_str());
+                      m_slots[i] = CCMenuItemExt::createSpriteExtra(sprite, [this, i](auto) {
+                          slot = i + 1;
+                          refresh();
+                      });
+                      m_slots[i]->setPosition({60.f + i * 60.f, 190.f});
+                      m_buttonMenu->addChild(m_slots[i]);
+                  }
+                  m_info = CCLabelBMFont::create("", "bigFont.fnt");
+                  m_info->setScale(0.4f);
+                  m_info->setPosition({180.f, 145.f});
+                  m_mainLayer->addChild(m_info);
+                  button("Save", 75.f, 100.f, &MacroPopup::save);
+                  button("Load", 180.f, 100.f, &MacroPopup::load);
+                  button("Delete", 285.f, 100.f, &MacroPopup::erase);
+                  button("Record", 75.f, 50.f, &MacroPopup::record);
+                  button("Play", 180.f, 50.f, &MacroPopup::play);
+                  button("View", 285.f, 50.f, &MacroPopup::view);
+                  refresh();
+                  return true;
+              }
+
+          public:
+              static MacroPopup* create() {
+                  auto popup = new MacroPopup();
+                  if (popup->init()) {
+                      popup->autorelease();
+                      return popup;
+                  }
+                  delete popup;
+                  return nullptr;
+              }
+          };
+
+          // One-tap deco: adds no-touch blocks and spikes over the selected objects.
+          struct Part { int id; float dy; float scale; bool flip; int tone; };
+          struct Style { char const* name; ccColor3B main; ccColor3B light; std::vector<Part> parts; };
+          static std::vector<Style> const styles = {
+              {"Neon Violet", {120, 40, 230}, {235, 120, 255}, {{1, 0, .75f, false, 0}, {1, 0, .35f, false, 1}, {8, 22, .5f, false, 1}, {98, 0, .5f, false, 1}, {8, -22, .35f, true, 0}}},
+              {"Crimson Fang", {140, 10, 40}, {255, 80, 120}, {{1, 0, .5f, false, 0}, {8, -20, .45f, true, 1}, {8, 20, .3f, false, 1}, {89, 0, .45f, false, 0}, {8, 26, .45f, false, 0}}},
+              {"White Ghost", {110, 110, 125}, {255, 255, 255}, {{1, 0, .8f, false, 0}, {1, 0, .55f, false, 1}, {1, 0, .25f, false, 0}, {8, 22, .45f, false, 1}, {98, 0, .35f, false, 1}, {8, -22, .45f, true, 1}}},
+              {"Pink Void", {60, 10, 70}, {255, 90, 200}, {{1, 0, .9f, false, 0}, {8, 0, .7f, false, 1}, {8, -4, .35f, false, 0}, {88, 0, .3f, false, 1}, {8, 24, .4f, false, 1}, {8, -24, .4f, true, 1}}},
+          };
+          static int styleIndex = 0;
+
+          class $modify(DecoUI, EditorUI) {
+              bool init(LevelEditorLayer* editor) {
+                  if (!EditorUI::init(editor)) return false;
+                  auto size = CCDirector::get()->getWinSize();
+                  auto menu = CCMenu::create();
+                  menu->setPosition({0.f, 0.f});
+
+                  auto pickSprite = ButtonSprite::create(styles[styleIndex].name);
+                  pickSprite->setScale(0.45f);
+                  auto pick = CCMenuItemExt::createSpriteExtra(pickSprite, [](auto) {
+                      styleIndex = (styleIndex + 1) % styles.size();
+                      Notification::create(fmt::format("Style: {}", styles[styleIndex].name))->show();
+                  });
+                  pick->setPosition({size.width / 2 - 70.f, size.height - 55.f});
+                  menu->addChild(pick);
+
+                  auto goSprite = ButtonSprite::create("Deco");
+                  goSprite->setScale(0.6f);
+                  auto go = CCMenuItemExt::createSpriteExtra(goSprite, [this](auto) { this->decorate(); });
+                  go->setPosition({size.width / 2 + 40.f, size.height - 55.f});
+                  menu->addChild(go);
+
+                  this->addChild(menu, 50);
+                  return true;
+              }
+
+              void decorate() {
+                  std::vector<CCPoint> spots;
+                  auto selected = this->getSelectedObjects();
+                  for (unsigned i = 0; selected && i < selected->count(); i++)
+                      spots.push_back(static_cast<GameObject*>(selected->objectAtIndex(i))->getPosition());
+                  if (spots.empty()) {
+                      Notification::create("Select some blocks first")->show();
+                      return;
+                  }
+                  auto& style = styles[styleIndex];
+                  // Two color channels per style: 901-908.
+                  int channel = 901 + styleIndex * 2;
+                  for (int tone = 0; tone < 2; tone++) {
+                      auto action = m_editorLayer->m_effectManager->getColorAction(channel + tone);
+                      auto color = tone ? style.light : style.main;
+                      action->m_color = action->m_fromColor = action->m_toColor = color;
+                      action->m_blending = tone == 1; // glow on the light color
+                  }
+                  for (auto spot : spots) {
+                      for (auto& part : style.parts) {
+                          auto object = m_editorLayer->createObject(part.id, {spot.x, spot.y + part.dy}, false);
+                          if (!object) continue;
+                          object->m_isNoTouch = true;
+                          object->setScale(part.scale);
+                          object->m_scaleX = object->m_scaleY = part.scale;
+                          if (part.flip) object->setFlipY(true);
+                          if (object->m_baseColor) object->m_baseColor->m_colorID = channel + part.tone;
+                      }
+                  }
+                  Notification::create("Decorated")->show();
+              }
+          };
+
+          class $modify(PauseLayer) {
+              void customSetup() {
+                  PauseLayer::customSetup();
+                  auto menu = CCMenu::create();
+                  menu->setPosition({45.f, CCDirector::get()->getWinSize().height / 2});
+
+                  auto add = [menu](char const* name, float y, auto action) {
+                      auto sprite = ButtonSprite::create(name);
+                      sprite->setScale(0.55f);
+                      auto button = CCMenuItemExt::createSpriteExtra(sprite, [action](auto) { action(); });
+                      button->setPosition({0.f, y});
+                      menu->addChild(button);
+                  };
+
+                  add("Macros", 30.f, [] {
+                      if (analyzing) return say("Wait for the analysis to finish");
+                      MacroPopup::create()->show();
+                  });
+                  add("Layout", 0.f, [] {
+                      layout = !layout;
+                      say(layout ? "Layout on: reopen the level" : "Layout off: reopen the level");
+                  });
+                  add("Analyze", -30.f, [] {
+                      if (analyzing) return finishAnalysis("Analysis cancelled");
+                      if (!PlayLayer::get()->m_isPracticeMode || macro.empty())
+                          return say("Use practice mode with a macro loaded");
+                      original = macro;
+                      target = 0;
+                      while (target < original.size() && !original[target].down) target++;
+                      if (target == original.size()) return say("Macro has no presses");
+                      windows.clear();
+                      offset = 0;
+                      dir = 0;
+                      size = 1;
+                      analyzing = playing = restart = true;
+                      recording = false;
+                      say("Analyzing: resume and wait");
+                  });
+                  this->addChild(menu, 100);
+              }
+          };
+          EOF
+          echo "# GB" > tools/about.md
+          cat > installer/mod.json <<'EOF'
+          {
+            "geode": "6.2.0",
+            "gd": { "win": "2.2091", "android": "2.2091" },
+            "id": "gb.installer",
+            "name": "GB Installer",
+            "version": "v1.0.0",
+            "developer": "GB",
+            "description": "Install and update the GB mods."
+          }
+          EOF
+          cat > installer/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.21)
+          set(CMAKE_CXX_STANDARD 23)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+          project(GBInstaller VERSION 1.0.0)
+          add_library(${PROJECT_NAME} SHARED main.cpp)
+          setup_geode_mod(${PROJECT_NAME})
+          EOF
+          cat > installer/main.cpp <<'EOF'
+          #include <Geode/Geode.hpp>
+          #include <Geode/modify/MenuLayer.hpp>
+          #include <Geode/utils/web.hpp>
+          #include <Geode/utils/async.hpp>
+          using namespace geode::prelude;
+
+          static std::string const BASE = "https://raw.githubusercontent.com/REPO_NAME/main/mods/";
+          static bool busy = false;
+
+          struct Entry { std::string id, name, version, file; bool supported; };
+
+          static void say(std::string const& text) { Notification::create(text)->show(); }
+
+          class InstallerPopup : public Popup {
+              std::vector<Entry> m_mods;
+              async::TaskHolder<web::WebResponse> m_list;
+              CCLabelBMFont* m_status = nullptr;
+
+              void addRow(size_t index, float y) {
+                  auto const& entry = m_mods[index];
+                  auto label = CCLabelBMFont::create(fmt::format("{} {}", entry.name, entry.version).c_str(), "bigFont.fnt");
+                  label->setAnchorPoint({0.f, 0.5f});
+                  label->limitLabelWidth(200.f, 0.45f, 0.1f);
+                  label->setPosition({20.f, y});
+                  m_mainLayer->addChild(label);
+
+                  auto mod = Loader::get()->getInstalledMod(entry.id);
+                  char const* action = !entry.supported ? "N/A" : !mod ? "Install"
+                      : mod->getVersion().toVString() == entry.version ? "Installed" : "Update";
+                  auto sprite = ButtonSprite::create(action);
+                  sprite->setScale(0.55f);
+                  auto button = CCMenuItemExt::createSpriteExtra(sprite, [entry, action](auto) {
+                      std::string what = action;
+                      if (what == "N/A") return say("Not made for this device");
+                      if (what == "Installed") return say("Already up to date");
+                      download(entry);
+                  });
+                  button->setPosition({300.f, y});
+                  m_buttonMenu->addChild(button);
+              }
+
+              static void download(Entry const& entry) {
+                  if (busy) return say("Wait for the current download");
+                  busy = true;
+                  say("Downloading " + entry.name);
+                  async::spawn(web::WebRequest().get(BASE + entry.file), [entry](web::WebResponse response) {
+                      busy = false;
+                      if (!response.ok()) return say("Download failed");
+                      auto mod = Loader::get()->getInstalledMod(entry.id);
+                      auto path = mod ? mod->getPackagePath() : dirs::getModsDir() / (entry.id + ".geode");
+                      if (!response.into(path)) return say("Could not save the mod");
+                      say(entry.name + " downloaded. Restart the game");
+                  });
+              }
+
+              void show_list(web::WebResponse response) {
+                  auto json = response.json();
+                  if (!response.ok() || !json) {
+                      m_status->setString("Could not get the mod list");
+                      return;
+                  }
+                  for (auto& item : json.unwrap()) {
+                      bool supported = false;
+                      for (auto& platform : item["platforms"])
+                          if (platform.asString().unwrapOr("") == GEODE_PLATFORM_SHORT_IDENTIFIER) supported = true;
+                      m_mods.push_back({
+                          item["id"].asString().unwrapOr(""), item["name"].asString().unwrapOr(""),
+                          item["version"].asString().unwrapOr(""), item["file"].asString().unwrapOr(""), supported
+                      });
+                  }
+                  m_status->setString("Restart after installing");
+                  for (size_t i = 0; i < m_mods.size() && i < 5; i++) addRow(i, 195.f - i * 35.f);
+              }
+
+              bool init() {
+                  if (!Popup::init(360.f, 260.f)) return false;
+                  this->setTitle("GB Installer");
+                  m_status = CCLabelBMFont::create("Loading...", "chatFont.fnt");
+                  m_status->setPosition({180.f, 18.f});
+                  m_mainLayer->addChild(m_status);
+                  m_list.spawn(web::WebRequest().get(BASE + "mods.json"),
+                      [this](web::WebResponse response) { this->show_list(std::move(response)); });
+                  return true;
+              }
+
+          public:
+              static InstallerPopup* create() {
+                  auto popup = new InstallerPopup();
+                  if (popup->init()) {
+                      popup->autorelease();
+                      return popup;
+                  }
+                  delete popup;
+                  return nullptr;
+              }
+          };
+
+          class $modify(MenuLayer) {
+              bool init() {
+                  if (!MenuLayer::init()) return false;
+                  auto menu = CCMenu::create();
+                  menu->setPosition({0.f, 0.f});
+                  auto button = CCMenuItemExt::createSpriteExtra(ButtonSprite::create("GB"), [](auto) {
+                      InstallerPopup::create()->show();
+                  });
+                  button->setPosition({35.f, CCDirector::get()->getWinSize().height / 2});
+                  menu->addChild(button);
+                  this->addChild(menu, 10);
+                  return true;
+              }
+          };
+          EOF
+          echo "# GB" > installer/about.md
+          sed "s|REPO_NAME|${{ github.repository }}|" installer/main.cpp > fixed.cpp && mv fixed.cpp installer/main.cpp
+
+      - uses: geode-sdk/build-geode-mod@main
+        id: build
+        with:
+          target: ${{ matrix.target }}
+          combine: true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mod-${{ matrix.target }}
+          path: ${{ steps.build.outputs.build-output }}
+
+  package:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: geode-sdk/build-geode-mod/combine@main
+        id: combine
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GB-Mods
+          path: ${{ steps.combine.outputs.build-output }}
